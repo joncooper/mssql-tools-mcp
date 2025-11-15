@@ -1,0 +1,34 @@
+{
+  "name": "mssql-tools-mcp",
+  "version": "1.0.0",
+  "description": "MCP server that wraps SQL Server Command Line Utilities (sqlcmd and bcp)",
+  "main": "dist/index.js",
+  "type": "module",
+  "bin": {
+    "mssql-tools-mcp": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "prepare": "npm run build",
+    "watch": "tsc --watch"
+  },
+  "keywords": [
+    "mcp",
+    "mssql",
+    "sqlcmd",
+    "bcp",
+    "sql-server"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.4"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.1",
+    "typescript": "^5.7.2"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
