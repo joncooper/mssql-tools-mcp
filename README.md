@@ -2,6 +2,13 @@
 
 A professional-grade Model Context Protocol (MCP) server that wraps SQL Server Command Line Utilities (`sqlcmd` and `bcp`), enabling LLMs to interact with Microsoft SQL Server databases with enterprise-level features.
 
+## 📚 Documentation
+
+- **[Quick Start Guide](QUICKSTART.md)** - Get up and running in 5 minutes
+- **[Installation Guide](INSTALLATION.md)** - Complete setup for all platforms (Claude Desktop, VSCode, Claude Code CLI, GitHub Copilot, Gemini CLI)
+- **[Configuration Guide](CONFIGURATION.md)** - Advanced configuration, security, and secret management
+- **[API Reference](#-available-tools)** - Full tool documentation (below)
+
 ## ✨ Features
 
 ### Core Capabilities
@@ -26,63 +33,44 @@ A professional-grade Model Context Protocol (MCP) server that wraps SQL Server C
 - **Resource Management** - MCP resources for discovering available connections
 - **Prompt Templates** - MCP prompts for database health checks and diagnostics
 
-## 📋 Prerequisites
+## ⚡ Quick Start
 
-### Install SQL Server Command Line Utilities
+**New to this MCP server?** See the **[Quick Start Guide](QUICKSTART.md)** for 5-minute setup!
 
-#### macOS (via Homebrew)
+### Prerequisites
+
+- **Node.js** 18.0.0 or higher
+- **SQL Server** instance (local or remote)
+- **mssql-tools** (`sqlcmd` and `bcp` commands)
+- One of: Claude Desktop, VSCode (Cline), Claude Code CLI, GitHub Copilot, or Gemini CLI
+
+### Installation
 
 ```bash
-# Install mssql-tools18 (recommended)
+# 1. Install mssql-tools (macOS example - see INSTALLATION.md for other platforms)
 brew tap microsoft/mssql-release https://github.com/Microsoft/homebrew-mssql-release
-brew update
 brew install mssql-tools18
 
-# Or install older version
-brew install mssql-tools
-```
-
-#### Linux (Ubuntu/Debian)
-
-```bash
-# Add Microsoft repository
-curl https://packages.microsoft.com/keys/microsoft.asc | sudo apt-key add -
-curl https://packages.microsoft.com/config/ubuntu/$(lsb_release -rs)/prod.list | sudo tee /etc/apt/sources.list.d/msprod.list
-
-# Install mssql-tools
-sudo apt-get update
-sudo apt-get install -y mssql-tools18 unixodbc-dev
-
-# Add to PATH (add to ~/.bashrc or ~/.zshrc for persistence)
-echo 'export PATH="$PATH:/opt/mssql-tools18/bin"' >> ~/.bashrc
-source ~/.bashrc
-```
-
-For other Linux distributions, see [Microsoft's official documentation](https://learn.microsoft.com/en-us/sql/linux/sql-server-linux-setup-tools).
-
-## 🚀 Installation
-
-```bash
-# Clone the repository
+# 2. Clone and build
 git clone <repository-url>
 cd mssql-tools-mcp
-
-# Install dependencies
 npm install
-
-# Build the project
 npm run build
+
+# 3. Configure your client (example for Claude Desktop)
+# Edit: ~/Library/Application Support/Claude/claude_desktop_config.json
 ```
 
-## ⚙️ Configuration
+**See [INSTALLATION.md](INSTALLATION.md) for detailed platform-specific setup for:**
+- Claude Desktop
+- VSCode (Cline/Claude Dev extension)
+- Claude Code CLI
+- GitHub Copilot
+- Gemini CLI
 
-### Quick Start - Claude Desktop
+### Basic Configuration
 
-Add to your Claude Desktop configuration file:
-
-**macOS**: `~/Library/Application Support/Claude/claude_desktop_config.json`
-
-**Linux**: `~/.config/Claude/claude_desktop_config.json`
+Claude Desktop example:
 
 ```json
 {
@@ -92,7 +80,8 @@ Add to your Claude Desktop configuration file:
       "args": ["/absolute/path/to/mssql-tools-mcp/dist/index.js"],
       "env": {
         "MSSQL_SERVER": "localhost",
-        "MSSQL_DATABASE": "master",
+        "MSSQL_USERNAME": "sa",
+        "MSSQL_PASSWORD": "YourPassword123",
         "LOG_LEVEL": "info"
       }
     }
@@ -100,9 +89,24 @@ Add to your Claude Desktop configuration file:
 }
 ```
 
-### Advanced Configuration
+**See [CONFIGURATION.md](CONFIGURATION.md) for:**
+- Connection profiles
+- Secure credential storage (AWS Secrets Manager, Azure Key Vault, 1Password)
+- Environment variables reference
+- Connection pool settings
 
-For connection profiles, secure credential storage, and advanced settings, see [CONFIGURATION.md](CONFIGURATION.md).
+### Testing Your Installation
+
+After configuration, test with these queries in your LLM client:
+
+```
+1. "Test the connection to my SQL Server"
+2. "List all databases"
+3. "Show me tables in the master database"
+4. "Run the database health check prompt"
+```
+
+**See [INSTALLATION.md](INSTALLATION.md#verification-tests)** for complete testing procedures and troubleshooting.
 
 ## 🛠️ Available Tools
 
