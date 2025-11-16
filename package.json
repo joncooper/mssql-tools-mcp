@@ -1,7 +1,7 @@
 {
   "name": "mssql-tools-mcp",
-  "version": "1.0.0",
-  "description": "MCP server that wraps SQL Server Command Line Utilities (sqlcmd and bcp)",
+  "version": "2.0.0",
+  "description": "Professional-grade MCP server for SQL Server with connection pooling, structured output, and enterprise features",
   "main": "dist/index.js",
   "type": "module",
   "bin": {

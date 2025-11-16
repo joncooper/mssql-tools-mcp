@@ -1,428 +1,417 @@
 #!/usr/bin/env node
 
-import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+/**
+ * MSSQL Tools MCP Server
+ * Professional-grade MCP server for SQL Server Command Line Utilities
+ */
+
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
+  ListResourcesRequestSchema,
+  ReadResourceRequestSchema,
+  ListPromptsRequestSchema,
+  GetPromptRequestSchema,
   Tool,
-} from "@modelcontextprotocol/sdk/types.js";
-import { execFile } from "child_process";
-import { promisify } from "util";
-import * as fs from "fs/promises";
-import * as path from "path";
+} from '@modelcontextprotocol/sdk/types.js';
 
-const execFileAsync = promisify(execFile);
+// Import modules
+import { logger } from './logger.js';
+import { configManager } from './config.js';
+import { connectionPool } from './connection-pool.js';
+import { sqlcmdExecutor } from './sqlcmd-executor.js';
+import { bcpExecutor } from './bcp-executor.js';
+import { resourceManager } from './resources.js';
+import { PROMPTS, getPromptQuery } from './prompts.js';
+import { formatErrorResponse } from './errors.js';
+import { OutputParser } from './output-parser.js';
+import { ServerConfig, QueryOptions, BcpOptions } from './types.js';
 
 // Tool definitions
 const TOOLS: Tool[] = [
+  // Core query execution
   {
-    name: "sqlcmd_execute_query",
-    description: "Execute a SQL query using sqlcmd and return the results. Supports SELECT, INSERT, UPDATE, DELETE, and other SQL statements.",
+    name: 'execute_query',
+    description: 'Execute a SQL query and return structured JSON results. Supports SELECT, INSERT, UPDATE, DELETE, and all SQL statements. Results are automatically paginated and can be formatted as JSON or text.',
     inputSchema: {
-      type: "object",
+      type: 'object',
       properties: {
         server: {
-          type: "string",
-          description: "SQL Server instance (e.g., 'localhost' or 'server,port')",
+          type: 'string',
+          description: 'SQL Server instance (e.g., "localhost" or "server,port"). Can be omitted if using environment variables or connection profile.',
         },
         database: {
-          type: "string",
-          description: "Database name (optional)",
+          type: 'string',
+          description: 'Database name (optional, uses default if not specified)',
         },
         username: {
-          type: "string",
-          description: "SQL Server username (optional, uses Windows auth if not provided)",
+          type: 'string',
+          description: 'SQL Server username (optional, uses environment variable or Windows auth)',
         },
         password: {
-          type: "string",
-          description: "SQL Server password (optional)",
+          type: 'string',
+          description: 'SQL Server password (optional, uses environment variable)',
         },
         query: {
-          type: "string",
-          description: "SQL query to execute",
+          type: 'string',
+          description: 'SQL query to execute',
         },
         timeout: {
-          type: "number",
-          description: "Query timeout in seconds (default: 30)",
+          type: 'number',
+          description: 'Query timeout in seconds (default: 30)',
+        },
+        maxRows: {
+          type: 'number',
+          description: 'Maximum rows to return (for pagination)',
+        },
+        offset: {
+          type: 'number',
+          description: 'Row offset for pagination (use with maxRows)',
+        },
+        outputFormat: {
+          type: 'string',
+          enum: ['json', 'text'],
+          description: 'Output format - "json" (default, structured data) or "text" (formatted table)',
+        },
+        connectionProfile: {
+          type: 'string',
+          description: 'Use a named connection profile instead of providing connection details',
         },
       },
-      required: ["server", "query"],
+      required: ['query'],
     },
   },
+
+  // Batch queries
   {
-    name: "sqlcmd_list_databases",
-    description: "List all databases on a SQL Server instance using sqlcmd",
+    name: 'execute_batch',
+    description: 'Execute multiple SQL queries in sequence. All queries share the same connection context.',
     inputSchema: {
-      type: "object",
+      type: 'object',
       properties: {
-        server: {
-          type: "string",
-          description: "SQL Server instance (e.g., 'localhost' or 'server,port')",
+        server: { type: 'string', description: 'SQL Server instance' },
+        database: { type: 'string', description: 'Database name' },
+        username: { type: 'string', description: 'SQL Server username (optional)' },
+        password: { type: 'string', description: 'SQL Server password (optional)' },
+        queries: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Array of SQL queries to execute in sequence',
         },
-        username: {
-          type: "string",
-          description: "SQL Server username (optional)",
-        },
-        password: {
-          type: "string",
-          description: "SQL Server password (optional)",
-        },
+        timeout: { type: 'number', description: 'Timeout per query in seconds' },
+        connectionProfile: { type: 'string', description: 'Use a named connection profile' },
       },
-      required: ["server"],
+      required: ['queries'],
     },
   },
+
+  // Connection testing
   {
-    name: "sqlcmd_list_tables",
-    description: "List all tables in a specific database using sqlcmd",
+    name: 'test_connection',
+    description: 'Test connection to SQL Server and verify credentials. Returns server version if successful.',
     inputSchema: {
-      type: "object",
+      type: 'object',
       properties: {
-        server: {
-          type: "string",
-          description: "SQL Server instance (e.g., 'localhost' or 'server,port')",
-        },
-        database: {
-          type: "string",
-          description: "Database name",
-        },
-        username: {
-          type: "string",
-          description: "SQL Server username (optional)",
-        },
-        password: {
-          type: "string",
-          description: "SQL Server password (optional)",
-        },
+        server: { type: 'string', description: 'SQL Server instance' },
+        database: { type: 'string', description: 'Database name (optional)' },
+        username: { type: 'string', description: 'SQL Server username (optional)' },
+        password: { type: 'string', description: 'SQL Server password (optional)' },
+        connectionProfile: { type: 'string', description: 'Use a named connection profile' },
       },
-      required: ["server", "database"],
     },
   },
+
+  // Schema exploration
   {
-    name: "sqlcmd_get_server_info",
-    description: "Get SQL Server version and instance information using sqlcmd",
+    name: 'list_databases',
+    description: 'List all databases on the SQL Server instance',
     inputSchema: {
-      type: "object",
+      type: 'object',
       properties: {
-        server: {
-          type: "string",
-          description: "SQL Server instance (e.g., 'localhost' or 'server,port')",
-        },
-        username: {
-          type: "string",
-          description: "SQL Server username (optional)",
-        },
-        password: {
-          type: "string",
-          description: "SQL Server password (optional)",
-        },
+        server: { type: 'string', description: 'SQL Server instance' },
+        username: { type: 'string', description: 'SQL Server username (optional)' },
+        password: { type: 'string', description: 'SQL Server password (optional)' },
+        connectionProfile: { type: 'string', description: 'Use a named connection profile' },
       },
-      required: ["server"],
     },
   },
+
   {
-    name: "bcp_export",
-    description: "Export data from a SQL Server table to a file using bcp (bulk copy program)",
+    name: 'list_tables',
+    description: 'List all tables in a database with schema information',
     inputSchema: {
-      type: "object",
+      type: 'object',
       properties: {
-        server: {
-          type: "string",
-          description: "SQL Server instance (e.g., 'localhost' or 'server,port')",
-        },
-        database: {
-          type: "string",
-          description: "Database name",
-        },
-        table: {
-          type: "string",
-          description: "Table name or SQL query (use 'queryout' format)",
-        },
-        output_file: {
-          type: "string",
-          description: "Output file path",
-        },
-        username: {
-          type: "string",
-          description: "SQL Server username (optional)",
-        },
-        password: {
-          type: "string",
-          description: "SQL Server password (optional)",
-        },
+        server: { type: 'string', description: 'SQL Server instance' },
+        database: { type: 'string', description: 'Database name' },
+        username: { type: 'string', description: 'SQL Server username (optional)' },
+        password: { type: 'string', description: 'SQL Server password (optional)' },
+        connectionProfile: { type: 'string', description: 'Use a named connection profile' },
+      },
+      required: ['database'],
+    },
+  },
+
+  {
+    name: 'describe_table',
+    description: 'Get detailed schema information for a table including columns, types, keys, and constraints',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        server: { type: 'string', description: 'SQL Server instance' },
+        database: { type: 'string', description: 'Database name' },
+        table: { type: 'string', description: 'Table name (with or without schema)' },
+        username: { type: 'string', description: 'SQL Server username (optional)' },
+        password: { type: 'string', description: 'SQL Server password (optional)' },
+        connectionProfile: { type: 'string', description: 'Use a named connection profile' },
+      },
+      required: ['database', 'table'],
+    },
+  },
+
+  {
+    name: 'list_stored_procedures',
+    description: 'List all stored procedures in a database',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        server: { type: 'string', description: 'SQL Server instance' },
+        database: { type: 'string', description: 'Database name' },
+        username: { type: 'string', description: 'SQL Server username (optional)' },
+        password: { type: 'string', description: 'SQL Server password (optional)' },
+        connectionProfile: { type: 'string', description: 'Use a named connection profile' },
+      },
+      required: ['database'],
+    },
+  },
+
+  {
+    name: 'list_views',
+    description: 'List all views in a database',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        server: { type: 'string', description: 'SQL Server instance' },
+        database: { type: 'string', description: 'Database name' },
+        username: { type: 'string', description: 'SQL Server username (optional)' },
+        password: { type: 'string', description: 'SQL Server password (optional)' },
+        connectionProfile: { type: 'string', description: 'Use a named connection profile' },
+      },
+      required: ['database'],
+    },
+  },
+
+  // BCP tools
+  {
+    name: 'export_table',
+    description: 'Export table data to a file using BCP (bulk copy program). Supports multiple formats and delimiters.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        server: { type: 'string', description: 'SQL Server instance' },
+        database: { type: 'string', description: 'Database name' },
+        table: { type: 'string', description: 'Table name (with or without schema)' },
+        outputFile: { type: 'string', description: 'Output file path' },
+        username: { type: 'string', description: 'SQL Server username (optional)' },
+        password: { type: 'string', description: 'SQL Server password (optional)' },
         format: {
-          type: "string",
-          enum: ["native", "character", "wide", "unicode"],
-          description: "Export format (default: character)",
+          type: 'string',
+          enum: ['native', 'character', 'wide', 'unicode'],
+          description: 'Export format (default: character)',
         },
-        field_terminator: {
-          type: "string",
-          description: "Field terminator for character format (default: tab)",
-        },
-        row_terminator: {
-          type: "string",
-          description: "Row terminator for character format (default: newline)",
-        },
+        fieldTerminator: { type: 'string', description: 'Field delimiter (default: tab)' },
+        rowTerminator: { type: 'string', description: 'Row delimiter (default: newline)' },
+        formatFile: { type: 'string', description: 'Path to BCP format file (optional)' },
+        connectionProfile: { type: 'string', description: 'Use a named connection profile' },
       },
-      required: ["server", "database", "table", "output_file"],
+      required: ['database', 'table', 'outputFile'],
     },
   },
+
   {
-    name: "bcp_import",
-    description: "Import data from a file to a SQL Server table using bcp (bulk copy program)",
+    name: 'import_table',
+    description: 'Import data from a file to a table using BCP. File must match table schema.',
     inputSchema: {
-      type: "object",
+      type: 'object',
       properties: {
-        server: {
-          type: "string",
-          description: "SQL Server instance (e.g., 'localhost' or 'server,port')",
-        },
-        database: {
-          type: "string",
-          description: "Database name",
-        },
-        table: {
-          type: "string",
-          description: "Target table name",
-        },
-        input_file: {
-          type: "string",
-          description: "Input file path",
-        },
-        username: {
-          type: "string",
-          description: "SQL Server username (optional)",
-        },
-        password: {
-          type: "string",
-          description: "SQL Server password (optional)",
-        },
+        server: { type: 'string', description: 'SQL Server instance' },
+        database: { type: 'string', description: 'Database name' },
+        table: { type: 'string', description: 'Table name (with or without schema)' },
+        inputFile: { type: 'string', description: 'Input file path' },
+        username: { type: 'string', description: 'SQL Server username (optional)' },
+        password: { type: 'string', description: 'SQL Server password (optional)' },
         format: {
-          type: "string",
-          enum: ["native", "character", "wide", "unicode"],
-          description: "Import format (default: character)",
+          type: 'string',
+          enum: ['native', 'character', 'wide', 'unicode'],
+          description: 'Import format (default: character)',
         },
-        field_terminator: {
-          type: "string",
-          description: "Field terminator for character format (default: tab)",
-        },
-        row_terminator: {
-          type: "string",
-          description: "Row terminator for character format (default: newline)",
-        },
-        batch_size: {
-          type: "number",
-          description: "Number of rows per batch",
-        },
+        fieldTerminator: { type: 'string', description: 'Field delimiter (default: tab)' },
+        rowTerminator: { type: 'string', description: 'Row delimiter (default: newline)' },
+        batchSize: { type: 'number', description: 'Rows per batch for commit' },
+        formatFile: { type: 'string', description: 'Path to BCP format file (optional)' },
+        errorFile: { type: 'string', description: 'Path to error log file (optional)' },
+        maxErrors: { type: 'number', description: 'Maximum errors before aborting (default: 10)' },
+        connectionProfile: { type: 'string', description: 'Use a named connection profile' },
       },
-      required: ["server", "database", "table", "input_file"],
+      required: ['database', 'table', 'inputFile'],
     },
   },
+
   {
-    name: "bcp_export_query",
-    description: "Export data from a SQL query to a file using bcp",
+    name: 'export_query',
+    description: 'Export results of a SQL query to a file using BCP',
     inputSchema: {
-      type: "object",
+      type: 'object',
       properties: {
-        server: {
-          type: "string",
-          description: "SQL Server instance (e.g., 'localhost' or 'server,port')",
-        },
-        database: {
-          type: "string",
-          description: "Database name",
-        },
-        query: {
-          type: "string",
-          description: "SQL query to export",
-        },
-        output_file: {
-          type: "string",
-          description: "Output file path",
-        },
-        username: {
-          type: "string",
-          description: "SQL Server username (optional)",
-        },
-        password: {
-          type: "string",
-          description: "SQL Server password (optional)",
-        },
-        field_terminator: {
-          type: "string",
-          description: "Field terminator (default: tab)",
-        },
-        row_terminator: {
-          type: "string",
-          description: "Row terminator (default: newline)",
-        },
+        server: { type: 'string', description: 'SQL Server instance' },
+        database: { type: 'string', description: 'Database name' },
+        query: { type: 'string', description: 'SQL query to export' },
+        outputFile: { type: 'string', description: 'Output file path' },
+        username: { type: 'string', description: 'SQL Server username (optional)' },
+        password: { type: 'string', description: 'SQL Server password (optional)' },
+        fieldTerminator: { type: 'string', description: 'Field delimiter (default: tab)' },
+        rowTerminator: { type: 'string', description: 'Row delimiter (default: newline)' },
+        connectionProfile: { type: 'string', description: 'Use a named connection profile' },
       },
-      required: ["server", "database", "query", "output_file"],
+      required: ['database', 'query', 'outputFile'],
+    },
+  },
+
+  {
+    name: 'generate_format_file',
+    description: 'Generate a BCP format file for a table. Format files define column mappings for bulk operations.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        server: { type: 'string', description: 'SQL Server instance' },
+        database: { type: 'string', description: 'Database name' },
+        table: { type: 'string', description: 'Table name' },
+        formatFile: { type: 'string', description: 'Output format file path' },
+        format: {
+          type: 'string',
+          enum: ['native', 'character', 'wide', 'unicode'],
+          description: 'Format type (default: character)',
+        },
+        username: { type: 'string', description: 'SQL Server username (optional)' },
+        password: { type: 'string', description: 'SQL Server password (optional)' },
+        connectionProfile: { type: 'string', description: 'Use a named connection profile' },
+      },
+      required: ['database', 'table', 'formatFile'],
+    },
+  },
+
+  // Pool management
+  {
+    name: 'pool_stats',
+    description: 'Get connection pool statistics including active, idle, and total connections',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+  },
+
+  {
+    name: 'clear_pool',
+    description: 'Clear all connections from the pool. Use when connections become stale or after configuration changes.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
     },
   },
 ];
 
-// Helper function to build sqlcmd arguments
-function buildSqlcmdArgs(params: {
-  server: string;
-  database?: string;
-  username?: string;
-  password?: string;
-  query?: string;
-  timeout?: number;
-}): string[] {
-  const args: string[] = [];
-
-  // Server
-  args.push("-S", params.server);
-
-  // Authentication
-  if (params.username && params.password) {
-    args.push("-U", params.username);
-    args.push("-P", params.password);
-  } else if (params.username) {
-    args.push("-U", params.username);
-  } else {
-    // Use trusted connection (Windows auth or default)
-    args.push("-E");
-  }
-
-  // Database
-  if (params.database) {
-    args.push("-d", params.database);
-  }
-
-  // Query
-  if (params.query) {
-    args.push("-Q", params.query);
-  }
-
-  // Timeout
-  if (params.timeout) {
-    args.push("-t", params.timeout.toString());
-  }
-
-  // Additional flags for better output
-  args.push("-h", "-1"); // No headers
-  args.push("-s", "|"); // Column separator
-  args.push("-W"); // Remove trailing spaces
-
-  return args;
-}
-
-// Helper function to build bcp arguments
-function buildBcpArgs(params: {
-  database: string;
-  table: string;
-  file: string;
-  server: string;
-  username?: string;
-  password?: string;
-  direction: "in" | "out" | "queryout";
-  format?: string;
-  field_terminator?: string;
-  row_terminator?: string;
-  batch_size?: number;
-}): string[] {
-  const args: string[] = [];
-
-  // Table or query
-  if (params.direction === "queryout") {
-    args.push(params.table);
-  } else {
-    args.push(`${params.database}.${params.table}`);
-  }
-
-  // Direction
-  args.push(params.direction);
-
-  // File
-  args.push(params.file);
-
-  // Server
-  args.push("-S", params.server);
-
-  // Authentication
-  if (params.username && params.password) {
-    args.push("-U", params.username);
-    args.push("-P", params.password);
-  } else if (params.username) {
-    args.push("-U", params.username);
-  } else {
-    args.push("-T"); // Trusted connection
-  }
-
-  // Format
-  if (params.format === "native") {
-    args.push("-n");
-  } else if (params.format === "wide") {
-    args.push("-w");
-  } else if (params.format === "unicode") {
-    args.push("-N");
-  } else {
-    // Character format (default)
-    args.push("-c");
-  }
-
-  // Field terminator
-  if (params.field_terminator) {
-    args.push("-t", params.field_terminator);
-  }
-
-  // Row terminator
-  if (params.row_terminator) {
-    args.push("-r", params.row_terminator);
-  }
-
-  // Batch size
-  if (params.batch_size) {
-    args.push("-b", params.batch_size.toString());
-  }
-
-  return args;
-}
-
-// Helper function to find the command path
-async function findCommand(command: string): Promise<string> {
-  // Try common locations
-  const possiblePaths = [
-    `/opt/mssql-tools/bin/${command}`,
-    `/opt/mssql-tools18/bin/${command}`,
-    `/usr/local/opt/mssql-tools/bin/${command}`,
-    `/usr/bin/${command}`,
-    `/usr/local/bin/${command}`,
-  ];
-
-  for (const cmdPath of possiblePaths) {
-    try {
-      await fs.access(cmdPath);
-      return cmdPath;
-    } catch {
-      // Continue to next path
+/**
+ * Resolve server configuration from args, profile, or environment
+ */
+function resolveConfig(args: any): ServerConfig {
+  // If connection profile is specified, use it
+  if (args.connectionProfile) {
+    const profile = resourceManager.getProfile(args.connectionProfile);
+    if (!profile) {
+      throw new Error(`Connection profile not found: ${args.connectionProfile}`);
     }
+
+    // Merge profile with any override args (password can be provided separately for security)
+    return configManager.mergeWithEnvironment({
+      server: args.server || profile.server,
+      database: args.database || profile.database,
+      username: args.username || profile.username,
+      password: args.password, // Allow password override
+      port: args.port || profile.port,
+      trustServerCertificate: args.trustServerCertificate ?? profile.trustServerCertificate,
+    });
   }
 
-  // If not found in common locations, assume it's in PATH
-  return command;
+  // Otherwise merge args with environment
+  return configManager.mergeWithEnvironment({
+    server: args.server,
+    database: args.database,
+    username: args.username,
+    password: args.password,
+    port: args.port,
+    trustServerCertificate: args.trustServerCertificate,
+  });
 }
 
-// Main server implementation
+// Initialize server
 const server = new Server(
   {
-    name: "mssql-tools-mcp",
-    version: "1.0.0",
+    name: 'mssql-tools-mcp',
+    version: '2.0.0',
   },
   {
     capabilities: {
       tools: {},
+      resources: {},
+      prompts: {},
     },
   }
 );
 
 // List tools handler
 server.setRequestHandler(ListToolsRequestSchema, async () => {
+  logger.debug('Listing tools');
+  return { tools: TOOLS };
+});
+
+// List resources handler
+server.setRequestHandler(ListResourcesRequestSchema, async () => {
+  logger.debug('Listing resources');
+  return { resources: resourceManager.getResources() };
+});
+
+// Read resource handler
+server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+  const { uri } = request.params;
+  logger.debug('Reading resource', { uri });
+  return resourceManager.readResource(uri);
+});
+
+// List prompts handler
+server.setRequestHandler(ListPromptsRequestSchema, async () => {
+  logger.debug('Listing prompts');
+  return { prompts: PROMPTS };
+});
+
+// Get prompt handler
+server.setRequestHandler(GetPromptRequestSchema, async (request) => {
+  const { name, arguments: args = {} } = request.params;
+  logger.debug('Getting prompt', { name, args });
+
+  const query = getPromptQuery(name, args as Record<string, string>);
+
   return {
-    tools: TOOLS,
+    messages: [
+      {
+        role: 'user',
+        content: {
+          type: 'text',
+          text: `Execute this SQL Server diagnostic query:\n\n${query}`,
+        },
+      },
+    ],
   };
 });
 
@@ -431,193 +420,272 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args } = request.params;
 
   if (!args) {
-    throw new Error("No arguments provided");
+    throw new Error('No arguments provided');
   }
+
+  logger.info('Tool called', { tool: name });
 
   try {
     switch (name) {
-      case "sqlcmd_execute_query": {
-        const sqlcmdPath = await findCommand("sqlcmd");
-        const cmdArgs = buildSqlcmdArgs({
-          server: args.server as string,
-          database: args.database as string | undefined,
-          username: args.username as string | undefined,
-          password: args.password as string | undefined,
-          query: args.query as string,
+      // Query execution
+      case 'execute_query': {
+        const config = resolveConfig(args);
+        const options: QueryOptions = {
           timeout: args.timeout as number | undefined,
-        });
+          maxRows: args.maxRows as number | undefined,
+          offset: args.offset as number | undefined,
+          outputFormat: (args.outputFormat as 'json' | 'text') || 'json',
+        };
 
-        const { stdout, stderr } = await execFileAsync(sqlcmdPath, cmdArgs);
+        const result = await sqlcmdExecutor.executeQuery(
+          config,
+          args.query as string,
+          options
+        );
 
-        if (stderr && !stdout) {
-          throw new Error(stderr);
-        }
+        const output =
+          options.outputFormat === 'text'
+            ? OutputParser.formatAsText(result)
+            : OutputParser.formatAsJson(result);
+
+        return {
+          content: [{ type: 'text', text: output }],
+        };
+      }
+
+      case 'execute_batch': {
+        const config = resolveConfig(args);
+        const queries = args.queries as string[];
+        const options: QueryOptions = {
+          timeout: args.timeout as number | undefined,
+        };
+
+        const results = await sqlcmdExecutor.executeBatch(config, queries, options);
+
+        const output = JSON.stringify(
+          results.map((r, i) => ({
+            query: queries[i].substring(0, 100) + '...',
+            rowCount: r.rowCount,
+            executionTime: r.executionTime,
+          })),
+          null,
+          2
+        );
 
         return {
           content: [
             {
-              type: "text",
-              text: stdout || "Query executed successfully (no output)",
+              type: 'text',
+              text: `Batch completed: ${results.length} queries executed\n\n${output}`,
             },
           ],
         };
       }
 
-      case "sqlcmd_list_databases": {
-        const sqlcmdPath = await findCommand("sqlcmd");
-        const query = "SELECT name FROM sys.databases ORDER BY name";
-        const cmdArgs = buildSqlcmdArgs({
-          server: args.server as string,
-          username: args.username as string | undefined,
-          password: args.password as string | undefined,
-          query,
-        });
-
-        const { stdout, stderr } = await execFileAsync(sqlcmdPath, cmdArgs);
-
-        if (stderr && !stdout) {
-          throw new Error(stderr);
-        }
+      case 'test_connection': {
+        const config = resolveConfig(args);
+        const result = await sqlcmdExecutor.testConnection(config);
 
         return {
           content: [
             {
-              type: "text",
-              text: stdout || "No databases found",
+              type: 'text',
+              text: JSON.stringify(result, null, 2),
             },
           ],
         };
       }
 
-      case "sqlcmd_list_tables": {
-        const sqlcmdPath = await findCommand("sqlcmd");
-        const query = `SELECT TABLE_SCHEMA + '.' + TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_SCHEMA, TABLE_NAME`;
-        const cmdArgs = buildSqlcmdArgs({
-          server: args.server as string,
-          database: args.database as string,
-          username: args.username as string | undefined,
-          password: args.password as string | undefined,
-          query,
-        });
-
-        const { stdout, stderr } = await execFileAsync(sqlcmdPath, cmdArgs);
-
-        if (stderr && !stdout) {
-          throw new Error(stderr);
-        }
+      // Schema exploration
+      case 'list_databases': {
+        const config = resolveConfig(args);
+        const databases = await sqlcmdExecutor.listDatabases(config);
 
         return {
           content: [
             {
-              type: "text",
-              text: stdout || "No tables found",
+              type: 'text',
+              text: JSON.stringify({ databases, count: databases.length }, null, 2),
             },
           ],
         };
       }
 
-      case "sqlcmd_get_server_info": {
-        const sqlcmdPath = await findCommand("sqlcmd");
-        const query = "SELECT @@VERSION AS Version, @@SERVERNAME AS ServerName, SERVERPROPERTY('Edition') AS Edition";
-        const cmdArgs = buildSqlcmdArgs({
-          server: args.server as string,
-          username: args.username as string | undefined,
-          password: args.password as string | undefined,
-          query,
-        });
-
-        const { stdout, stderr } = await execFileAsync(sqlcmdPath, cmdArgs);
-
-        if (stderr && !stdout) {
-          throw new Error(stderr);
-        }
+      case 'list_tables': {
+        const config = resolveConfig(args);
+        const tables = await sqlcmdExecutor.listTables(config);
 
         return {
           content: [
             {
-              type: "text",
-              text: stdout || "No server information available",
+              type: 'text',
+              text: JSON.stringify({ tables, count: tables.length }, null, 2),
             },
           ],
         };
       }
 
-      case "bcp_export": {
-        const bcpPath = await findCommand("bcp");
-        const cmdArgs = buildBcpArgs({
-          database: args.database as string,
-          table: args.table as string,
-          file: args.output_file as string,
-          server: args.server as string,
-          username: args.username as string | undefined,
-          password: args.password as string | undefined,
-          direction: "out",
-          format: args.format as string | undefined,
-          field_terminator: args.field_terminator as string | undefined,
-          row_terminator: args.row_terminator as string | undefined,
-        });
-
-        const { stdout, stderr } = await execFileAsync(bcpPath, cmdArgs);
+      case 'describe_table': {
+        const config = resolveConfig(args);
+        const result = await sqlcmdExecutor.describeTable(config, args.table as string);
 
         return {
           content: [
             {
-              type: "text",
-              text: `Export completed successfully.\n\nOutput:\n${stdout}\n${stderr || ""}`,
+              type: 'text',
+              text: OutputParser.formatAsJson(result),
             },
           ],
         };
       }
 
-      case "bcp_import": {
-        const bcpPath = await findCommand("bcp");
-        const cmdArgs = buildBcpArgs({
-          database: args.database as string,
-          table: args.table as string,
-          file: args.input_file as string,
-          server: args.server as string,
-          username: args.username as string | undefined,
-          password: args.password as string | undefined,
-          direction: "in",
-          format: args.format as string | undefined,
-          field_terminator: args.field_terminator as string | undefined,
-          row_terminator: args.row_terminator as string | undefined,
-          batch_size: args.batch_size as number | undefined,
-        });
-
-        const { stdout, stderr } = await execFileAsync(bcpPath, cmdArgs);
+      case 'list_stored_procedures': {
+        const config = resolveConfig(args);
+        const procedures = await sqlcmdExecutor.listStoredProcedures(config);
 
         return {
           content: [
             {
-              type: "text",
-              text: `Import completed successfully.\n\nOutput:\n${stdout}\n${stderr || ""}`,
+              type: 'text',
+              text: JSON.stringify({ procedures, count: procedures.length }, null, 2),
             },
           ],
         };
       }
 
-      case "bcp_export_query": {
-        const bcpPath = await findCommand("bcp");
-        const cmdArgs = buildBcpArgs({
-          database: args.database as string,
-          table: args.query as string,
-          file: args.output_file as string,
-          server: args.server as string,
-          username: args.username as string | undefined,
-          password: args.password as string | undefined,
-          direction: "queryout",
-          field_terminator: args.field_terminator as string | undefined,
-          row_terminator: args.row_terminator as string | undefined,
-        });
-
-        const { stdout, stderr } = await execFileAsync(bcpPath, cmdArgs);
+      case 'list_views': {
+        const config = resolveConfig(args);
+        const views = await sqlcmdExecutor.listViews(config);
 
         return {
           content: [
             {
-              type: "text",
-              text: `Export completed successfully.\n\nOutput:\n${stdout}\n${stderr || ""}`,
+              type: 'text',
+              text: JSON.stringify({ views, count: views.length }, null, 2),
+            },
+          ],
+        };
+      }
+
+      // BCP operations
+      case 'export_table': {
+        const config = resolveConfig(args);
+        const options: BcpOptions = {
+          format: args.format as BcpOptions['format'],
+          fieldTerminator: args.fieldTerminator as string | undefined,
+          rowTerminator: args.rowTerminator as string | undefined,
+          formatFile: args.formatFile as string | undefined,
+        };
+
+        const result = await bcpExecutor.exportTable(
+          config,
+          args.table as string,
+          args.outputFile as string,
+          options
+        );
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Export completed: ${result.rowsExported} rows exported to ${args.outputFile}\n\n${result.message}`,
+            },
+          ],
+        };
+      }
+
+      case 'import_table': {
+        const config = resolveConfig(args);
+        const options: BcpOptions = {
+          format: args.format as BcpOptions['format'],
+          fieldTerminator: args.fieldTerminator as string | undefined,
+          rowTerminator: args.rowTerminator as string | undefined,
+          batchSize: args.batchSize as number | undefined,
+          formatFile: args.formatFile as string | undefined,
+          errorFile: args.errorFile as string | undefined,
+          maxErrors: args.maxErrors as number | undefined,
+        };
+
+        const result = await bcpExecutor.importTable(
+          config,
+          args.table as string,
+          args.inputFile as string,
+          options
+        );
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Import completed: ${result.rowsImported} rows imported from ${args.inputFile}\n\n${result.message}`,
+            },
+          ],
+        };
+      }
+
+      case 'export_query': {
+        const config = resolveConfig(args);
+        const options: BcpOptions = {
+          fieldTerminator: args.fieldTerminator as string | undefined,
+          rowTerminator: args.rowTerminator as string | undefined,
+        };
+
+        const result = await bcpExecutor.exportQuery(
+          config,
+          args.query as string,
+          args.outputFile as string,
+          options
+        );
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Export completed: ${result.rowsExported} rows exported to ${args.outputFile}\n\n${result.message}`,
+            },
+          ],
+        };
+      }
+
+      case 'generate_format_file': {
+        const config = resolveConfig(args);
+        const result = await bcpExecutor.generateFormatFile(
+          config,
+          args.table as string,
+          args.formatFile as string,
+          { format: args.format as BcpOptions['format'] }
+        );
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Format file generated: ${args.formatFile}\n\n${result.message}`,
+            },
+          ],
+        };
+      }
+
+      // Pool management
+      case 'pool_stats': {
+        const stats = connectionPool.getStats();
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(stats, null, 2),
+            },
+          ],
+        };
+      }
+
+      case 'clear_pool': {
+        connectionPool.clear();
+        return {
+          content: [
+            {
+              type: 'text',
+              text: 'Connection pool cleared',
             },
           ],
         };
@@ -627,27 +695,48 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         throw new Error(`Unknown tool: ${name}`);
     }
   } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error);
+    logger.error('Tool execution failed', error as Error);
+    const errorResponse = formatErrorResponse(error as Error);
     return {
-      content: [
-        {
-          type: "text",
-          text: `Error: ${errorMessage}`,
-        },
-      ],
+      content: [{ type: 'text', text: errorResponse.text }],
       isError: true,
     };
   }
 });
 
-// Start the server
+// Graceful shutdown
+process.on('SIGINT', () => {
+  logger.info('Received SIGINT, shutting down');
+  connectionPool.shutdown();
+  process.exit(0);
+});
+
+process.on('SIGTERM', () => {
+  logger.info('Received SIGTERM, shutting down');
+  connectionPool.shutdown();
+  process.exit(0);
+});
+
+// Start server
 async function main() {
+  logger.info('MSSQL Tools MCP Server v2.0 starting...');
+
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error("MSSQL Tools MCP Server running on stdio");
+
+  logger.info('MSSQL Tools MCP Server running on stdio');
+  logger.info('Connection pool enabled', connectionPool.getStats());
+
+  // Log available connection profiles
+  const profiles = resourceManager.listProfiles();
+  if (profiles.length > 0) {
+    logger.info(`Loaded ${profiles.length} connection profile(s)`, {
+      profiles: profiles.map((p) => p.name),
+    });
+  }
 }
 
 main().catch((error) => {
-  console.error("Fatal error in main():", error);
+  logger.error('Fatal error in main()', error);
   process.exit(1);
 });
